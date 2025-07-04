@@ -1,0 +1,313 @@
+(define-constant CONTRACT_OWNER tx-sender)
+(define-constant ERR_UNAUTHORIZED (err u100))
+(define-constant ERR_PASSPORT_NOT_FOUND (err u101))
+(define-constant ERR_PASSPORT_EXPIRED (err u102))
+(define-constant ERR_PASSPORT_REVOKED (err u103))
+(define-constant ERR_INVALID_ISSUER (err u104))
+(define-constant ERR_PASSPORT_EXISTS (err u105))
+(define-constant ERR_INVALID_EXPIRY (err u106))
+(define-constant ERR_INVALID_TRAVEL_ENTRY (err u107))
+(define-constant ERR_BORDER_AGENT_UNAUTHORIZED (err u108))
+(define-constant ERR_DUPLICATE_ENTRY (err u109))
+
+(define-map authorized-issuers principal bool)
+
+(define-map passports
+  { holder: principal }
+  {
+    passport-id: (string-ascii 50),
+    full-name: (string-ascii 100),
+    nationality: (string-ascii 50),
+    date-of-birth: (string-ascii 10),
+    issued-at: uint,
+    expires-at: uint,
+    issuer: principal,
+    is-revoked: bool
+  }
+)
+
+(define-map visas
+  { holder: principal, country: (string-ascii 50) }
+  {
+    visa-id: (string-ascii 50),
+    visa-type: (string-ascii 30),
+    issued-at: uint,
+    expires-at: uint,
+    issuer: principal,
+    is-revoked: bool,
+    entry-allowed: bool
+  }
+)
+
+(define-map passport-counter principal uint)
+(define-map visa-counter principal uint)
+
+(define-data-var total-passports uint u0)
+(define-data-var total-visas uint u0)
+
+(define-public (authorize-issuer (issuer principal))
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_UNAUTHORIZED)
+    (ok (map-set authorized-issuers issuer true))
+  )
+)
+
+(define-public (revoke-issuer (issuer principal))
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_UNAUTHORIZED)
+    (ok (map-delete authorized-issuers issuer))
+  )
+)
+
+(define-public (issue-passport 
+  (holder principal)
+  (passport-id (string-ascii 50))
+  (full-name (string-ascii 100))
+  (nationality (string-ascii 50))
+  (date-of-birth (string-ascii 10))
+  (validity-years uint)
+)
+  (let
+    (
+      (current-time stacks-block-height)
+      (expiry-time (+ current-time (* validity-years u31536000)))
+    )
+    (asserts! (default-to false (map-get? authorized-issuers tx-sender)) ERR_INVALID_ISSUER)
+    (asserts! (is-none (map-get? passports { holder: holder })) ERR_PASSPORT_EXISTS)
+    (asserts! (> validity-years u0) ERR_INVALID_EXPIRY)
+    (map-set passports
+      { holder: holder }
+      {
+        passport-id: passport-id,
+        full-name: full-name,
+        nationality: nationality,
+        date-of-birth: date-of-birth,
+        issued-at: current-time,
+        expires-at: expiry-time,
+        issuer: tx-sender,
+        is-revoked: false
+      }
+    )
+    (map-set passport-counter tx-sender (+ (default-to u0 (map-get? passport-counter tx-sender)) u1))
+    (var-set total-passports (+ (var-get total-passports) u1))
+    (ok passport-id)
+  )
+)
+(define-public (issue-visa
+  (holder principal)
+  (country (string-ascii 50))
+  (visa-id (string-ascii 50))
+  (visa-type (string-ascii 30))
+  (validity-days uint)
+)
+  (let
+    (
+      (current-time stacks-block-height)
+      (expiry-time (+ current-time (* validity-days u86400)))
+      (passport-data (map-get? passports { holder: holder }))
+    )
+    (asserts! (default-to false (map-get? authorized-issuers tx-sender)) ERR_INVALID_ISSUER)
+    (asserts! (is-some passport-data) ERR_PASSPORT_NOT_FOUND)
+    (asserts! (> validity-days u0) ERR_INVALID_EXPIRY)
+    (asserts! (not (get is-revoked (unwrap-panic passport-data))) ERR_PASSPORT_REVOKED)
+    (asserts! (> (get expires-at (unwrap-panic passport-data)) current-time) ERR_PASSPORT_EXPIRED)
+    (map-set visas
+      { holder: holder, country: country }
+      {
+        visa-id: visa-id,
+        visa-type: visa-type,
+        issued-at: current-time,
+        expires-at: expiry-time,
+        issuer: tx-sender,
+        is-revoked: false,
+        entry-allowed: true
+      }
+    )
+    (map-set visa-counter tx-sender (+ (default-to u0 (map-get? visa-counter tx-sender)) u1))
+    (var-set total-visas (+ (var-get total-visas) u1))
+    (ok visa-id)
+  )
+)
+(define-public (revoke-passport (holder principal))
+  (let
+    (
+      (passport-data (map-get? passports { holder: holder }))
+    )
+    (asserts! (is-some passport-data) ERR_PASSPORT_NOT_FOUND)
+    (asserts! (or 
+      (is-eq tx-sender CONTRACT_OWNER)
+      (is-eq tx-sender (get issuer (unwrap-panic passport-data)))
+    ) ERR_UNAUTHORIZED)
+    (map-set passports
+      { holder: holder }
+      (merge (unwrap-panic passport-data) { is-revoked: true })
+    )
+    (ok true)
+  )
+)
+
+(define-public (revoke-visa (holder principal) (country (string-ascii 50)))
+  (let
+    (
+      (visa-data (map-get? visas { holder: holder, country: country }))
+    )
+    (asserts! (is-some visa-data) ERR_PASSPORT_NOT_FOUND)
+    (asserts! (or 
+      (is-eq tx-sender CONTRACT_OWNER)
+      (is-eq tx-sender (get issuer (unwrap-panic visa-data)))
+    ) ERR_UNAUTHORIZED)
+    (map-set visas
+      { holder: holder, country: country }
+      (merge (unwrap-panic visa-data) { is-revoked: true })
+    )
+    (ok true)
+  )
+)
+
+(define-read-only (verify-passport (holder principal))
+  (let
+    (
+      (passport-data (map-get? passports { holder: holder }))
+      (current-time stacks-block-height)
+    )
+    (match passport-data
+      passport-info
+      (ok {
+        valid: (and 
+          (not (get is-revoked passport-info))
+          (> (get expires-at passport-info) current-time)
+        ),
+        passport-id: (get passport-id passport-info),
+        full-name: (get full-name passport-info),
+        nationality: (get nationality passport-info),
+        expires-at: (get expires-at passport-info),
+        issuer: (get issuer passport-info)
+      })
+      ERR_PASSPORT_NOT_FOUND
+    )
+  )
+)
+
+(define-read-only (verify-visa (holder principal) (country (string-ascii 50)))
+  (let
+    (
+      (visa-data (map-get? visas { holder: holder, country: country }))
+      (current-time stacks-block-height)
+    )
+    (match visa-data
+      visa-info
+      (ok {
+        valid: (and 
+          (not (get is-revoked visa-info))
+          (> (get expires-at visa-info) current-time)
+          (get entry-allowed visa-info)
+        ),
+        visa-id: (get visa-id visa-info),
+        visa-type: (get visa-type visa-info),
+        expires-at: (get expires-at visa-info),
+        issuer: (get issuer visa-info)
+      })
+      ERR_PASSPORT_NOT_FOUND
+    )
+  )
+)
+
+(define-read-only (get-passport (holder principal))
+  (map-get? passports { holder: holder })
+)
+
+(define-read-only (get-visa (holder principal) (country (string-ascii 50)))
+  (map-get? visas { holder: holder, country: country })
+)
+
+(define-read-only (is-authorized-issuer (issuer principal))
+  (default-to false (map-get? authorized-issuers issuer))
+)
+
+(define-read-only (get-issuer-stats (issuer principal))
+  (ok {
+    passports-issued: (default-to u0 (map-get? passport-counter issuer)),
+    visas-issued: (default-to u0 (map-get? visa-counter issuer))
+  })
+)
+
+(define-read-only (get-system-stats)
+  (ok {
+    total-passports: (var-get total-passports),
+    total-visas: (var-get total-visas)
+  })
+)
+
+(map-set authorized-issuers CONTRACT_OWNER true)
+
+
+(define-map border-agents principal bool)
+
+(define-map travel-entries
+  { holder: principal, entry-id: (string-ascii 50) }
+  {
+    country: (string-ascii 50),
+    entry-point: (string-ascii 100),
+    entry-type: (string-ascii 20),
+    timestamp: uint,
+    agent: principal,
+    purpose: (string-ascii 50)
+  }
+)
+
+(define-map travel-counter principal uint)
+(define-data-var total-entries uint u0)
+
+(define-public (authorize-border-agent (agent principal))
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_UNAUTHORIZED)
+    (ok (map-set border-agents agent true))
+  )
+)
+
+(define-public (record-travel-entry
+  (holder principal)
+  (entry-id (string-ascii 50))
+  (country (string-ascii 50))
+  (entry-point (string-ascii 100))
+  (entry-type (string-ascii 20))
+  (purpose (string-ascii 50))
+)
+  (let
+    (
+      (current-time stacks-block-height)
+      (passport-data (map-get? passports { holder: holder }))
+    )
+    (asserts! (default-to false (map-get? border-agents tx-sender)) ERR_BORDER_AGENT_UNAUTHORIZED)
+    (asserts! (is-some passport-data) ERR_PASSPORT_NOT_FOUND)
+    (asserts! (not (get is-revoked (unwrap-panic passport-data))) ERR_PASSPORT_REVOKED)
+    (asserts! (> (get expires-at (unwrap-panic passport-data)) current-time) ERR_PASSPORT_EXPIRED)
+    (asserts! (is-none (map-get? travel-entries { holder: holder, entry-id: entry-id })) ERR_DUPLICATE_ENTRY)
+    (map-set travel-entries
+      { holder: holder, entry-id: entry-id }
+      {
+        country: country,
+        entry-point: entry-point,
+        entry-type: entry-type,
+        timestamp: current-time,
+        agent: tx-sender,
+        purpose: purpose
+      }
+    )
+    (map-set travel-counter holder (+ (default-to u0 (map-get? travel-counter holder)) u1))
+    (var-set total-entries (+ (var-get total-entries) u1))
+    (ok entry-id)
+  )
+)
+
+(define-read-only (get-travel-entry (holder principal) (entry-id (string-ascii 50)))
+  (map-get? travel-entries { holder: holder, entry-id: entry-id })
+)
+
+(define-read-only (get-travel-count (holder principal))
+  (default-to u0 (map-get? travel-counter holder))
+)
+
+(define-read-only (is-authorized-border-agent (agent principal))
+  (default-to false (map-get? border-agents agent))
+)
