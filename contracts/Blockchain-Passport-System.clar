@@ -6,6 +6,9 @@
 (define-constant ERR_INVALID_ISSUER (err u104))
 (define-constant ERR_PASSPORT_EXISTS (err u105))
 (define-constant ERR_INVALID_EXPIRY (err u106))
+(define-constant ERR_INVALID_TRAVEL_ENTRY (err u107))
+(define-constant ERR_BORDER_AGENT_UNAUTHORIZED (err u108))
+(define-constant ERR_DUPLICATE_ENTRY (err u109))
 
 (define-map authorized-issuers principal bool)
 
@@ -236,3 +239,75 @@
 )
 
 (map-set authorized-issuers CONTRACT_OWNER true)
+
+
+(define-map border-agents principal bool)
+
+(define-map travel-entries
+  { holder: principal, entry-id: (string-ascii 50) }
+  {
+    country: (string-ascii 50),
+    entry-point: (string-ascii 100),
+    entry-type: (string-ascii 20),
+    timestamp: uint,
+    agent: principal,
+    purpose: (string-ascii 50)
+  }
+)
+
+(define-map travel-counter principal uint)
+(define-data-var total-entries uint u0)
+
+(define-public (authorize-border-agent (agent principal))
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_UNAUTHORIZED)
+    (ok (map-set border-agents agent true))
+  )
+)
+
+(define-public (record-travel-entry
+  (holder principal)
+  (entry-id (string-ascii 50))
+  (country (string-ascii 50))
+  (entry-point (string-ascii 100))
+  (entry-type (string-ascii 20))
+  (purpose (string-ascii 50))
+)
+  (let
+    (
+      (current-time stacks-block-height)
+      (passport-data (map-get? passports { holder: holder }))
+    )
+    (asserts! (default-to false (map-get? border-agents tx-sender)) ERR_BORDER_AGENT_UNAUTHORIZED)
+    (asserts! (is-some passport-data) ERR_PASSPORT_NOT_FOUND)
+    (asserts! (not (get is-revoked (unwrap-panic passport-data))) ERR_PASSPORT_REVOKED)
+    (asserts! (> (get expires-at (unwrap-panic passport-data)) current-time) ERR_PASSPORT_EXPIRED)
+    (asserts! (is-none (map-get? travel-entries { holder: holder, entry-id: entry-id })) ERR_DUPLICATE_ENTRY)
+    (map-set travel-entries
+      { holder: holder, entry-id: entry-id }
+      {
+        country: country,
+        entry-point: entry-point,
+        entry-type: entry-type,
+        timestamp: current-time,
+        agent: tx-sender,
+        purpose: purpose
+      }
+    )
+    (map-set travel-counter holder (+ (default-to u0 (map-get? travel-counter holder)) u1))
+    (var-set total-entries (+ (var-get total-entries) u1))
+    (ok entry-id)
+  )
+)
+
+(define-read-only (get-travel-entry (holder principal) (entry-id (string-ascii 50)))
+  (map-get? travel-entries { holder: holder, entry-id: entry-id })
+)
+
+(define-read-only (get-travel-count (holder principal))
+  (default-to u0 (map-get? travel-counter holder))
+)
+
+(define-read-only (is-authorized-border-agent (agent principal))
+  (default-to false (map-get? border-agents agent))
+)
