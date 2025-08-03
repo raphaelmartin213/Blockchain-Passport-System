@@ -10,6 +10,9 @@
 (define-constant ERR_BORDER_AGENT_UNAUTHORIZED (err u108))
 (define-constant ERR_DUPLICATE_ENTRY (err u109))
 
+(define-constant ERR_RENEWAL_NOT_ELIGIBLE (err u110))
+(define-constant ERR_PASSPORT_NOT_RENEWABLE (err u111))
+
 (define-map authorized-issuers principal bool)
 
 (define-map passports
@@ -310,4 +313,88 @@
 
 (define-read-only (is-authorized-border-agent (agent principal))
   (default-to false (map-get? border-agents agent))
+)
+
+
+(define-map passport-renewals
+  { holder: principal, renewal-id: uint }
+  {
+    old-passport-id: (string-ascii 50),
+    new-passport-id: (string-ascii 50),
+    renewed-at: uint,
+    renewal-reason: (string-ascii 30)
+  }
+)
+
+(define-map renewal-counter principal uint)
+(define-data-var total-renewals uint u0)
+
+(define-public (renew-passport
+  (holder principal)
+  (new-passport-id (string-ascii 50))
+  (renewal-reason (string-ascii 30))
+  (validity-years uint)
+)
+  (let
+    (
+      (current-time stacks-block-height)
+      (passport-data (unwrap! (map-get? passports { holder: holder }) ERR_PASSPORT_NOT_FOUND))
+      (expiry-time (+ current-time (* validity-years u31536000)))
+      (renewal-count (+ (default-to u0 (map-get? renewal-counter holder)) u1))
+      (time-until-expiry (- (get expires-at passport-data) current-time))
+    )
+    (asserts! (default-to false (map-get? authorized-issuers tx-sender)) ERR_INVALID_ISSUER)
+    (asserts! (not (get is-revoked passport-data)) ERR_PASSPORT_REVOKED)
+    (asserts! (< time-until-expiry u15552000) ERR_RENEWAL_NOT_ELIGIBLE)
+    (asserts! (> validity-years u0) ERR_INVALID_EXPIRY)
+    (map-set passport-renewals
+      { holder: holder, renewal-id: renewal-count }
+      {
+        old-passport-id: (get passport-id passport-data),
+        new-passport-id: new-passport-id,
+        renewed-at: current-time,
+        renewal-reason: renewal-reason
+      }
+    )
+    (map-set passports
+      { holder: holder }
+      (merge passport-data {
+        passport-id: new-passport-id,
+        issued-at: current-time,
+        expires-at: expiry-time,
+        issuer: tx-sender
+      })
+    )
+    (map-set renewal-counter holder renewal-count)
+    (var-set total-renewals (+ (var-get total-renewals) u1))
+    (ok new-passport-id)
+  )
+)
+
+(define-read-only (get-renewal-history (holder principal))
+  (ok {
+    renewal-count: (default-to u0 (map-get? renewal-counter holder)),
+    total-system-renewals: (var-get total-renewals)
+  })
+)
+
+(define-read-only (get-renewal-details (holder principal) (renewal-id uint))
+  (map-get? passport-renewals { holder: holder, renewal-id: renewal-id })
+)
+
+(define-read-only (is-renewal-eligible (holder principal))
+  (match (map-get? passports { holder: holder })
+    passport-data
+    (let
+      (
+        (current-time stacks-block-height)
+        (time-until-expiry (- (get expires-at passport-data) current-time))
+      )
+      (ok (and
+        (not (get is-revoked passport-data))
+        (< time-until-expiry u15552000)
+      ))
+    )
+    ERR_PASSPORT_NOT_FOUND
+  )
 )
