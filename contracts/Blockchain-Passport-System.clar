@@ -13,6 +13,11 @@
 (define-constant ERR_RENEWAL_NOT_ELIGIBLE (err u110))
 (define-constant ERR_PASSPORT_NOT_RENEWABLE (err u111))
 
+(define-constant ERR_CONTACT_NOT_FOUND (err u200))
+(define-constant ERR_CONTACT_EXISTS (err u201))
+(define-constant ERR_MAX_CONTACTS_REACHED (err u202))
+(define-constant ERR_INVALID_CONTACT_DATA (err u203))
+
 (define-map authorized-issuers principal bool)
 
 (define-map passports
@@ -397,4 +402,92 @@
     )
     ERR_PASSPORT_NOT_FOUND
   )
+)
+
+(define-map emergency-contacts
+  { holder: principal, contact-id: uint }
+  {
+    name: (string-ascii 100),
+    relationship: (string-ascii 30),
+    phone: (string-ascii 20),
+    email: (string-ascii 100),
+    country: (string-ascii 50),
+    is-primary: bool,
+    registered-at: uint
+  }
+)
+
+(define-map contact-counter principal uint)
+(define-map contact-access-log
+  { holder: principal, access-id: uint }
+  {
+    accessed-by: principal,
+    accessed-at: uint,
+    reason: (string-ascii 50)
+  }
+)
+(define-map access-counter principal uint)
+(define-data-var total-contacts uint u0)
+
+(define-public (register-emergency-contact
+  (name (string-ascii 100))
+  (relationship (string-ascii 30))
+  (phone (string-ascii 20))
+  (email (string-ascii 100))
+  (country (string-ascii 50))
+  (is-primary bool)
+)
+  (let
+    (
+      (current-time stacks-block-height)
+      (contact-count (default-to u0 (map-get? contact-counter tx-sender)))
+      (new-contact-id (+ contact-count u1))
+    )
+    (asserts! (< contact-count u5) ERR_MAX_CONTACTS_REACHED)
+    (asserts! (> (len name) u0) ERR_INVALID_CONTACT_DATA)
+    (asserts! (> (len phone) u0) ERR_INVALID_CONTACT_DATA)
+    (map-set emergency-contacts
+      { holder: tx-sender, contact-id: new-contact-id }
+      {
+        name: name,
+        relationship: relationship,
+        phone: phone,
+        email: email,
+        country: country,
+        is-primary: is-primary,
+        registered-at: current-time
+      }
+    )
+    (map-set contact-counter tx-sender new-contact-id)
+    (var-set total-contacts (+ (var-get total-contacts) u1))
+    (ok new-contact-id)
+  )
+)
+
+(define-public (access-emergency-contacts
+  (holder principal)
+  (reason (string-ascii 50))
+)
+  (let
+    (
+      (current-time stacks-block-height)
+      (access-count (+ (default-to u0 (map-get? access-counter holder)) u1))
+    )
+    (asserts! (default-to false (map-get? border-agents tx-sender)) ERR_BORDER_AGENT_UNAUTHORIZED)
+    (asserts! (is-some (map-get? passports { holder: holder })) ERR_PASSPORT_NOT_FOUND)
+    (map-set contact-access-log
+      { holder: holder, access-id: access-count }
+      {
+        accessed-by: tx-sender,
+        accessed-at: current-time,
+        reason: reason
+      }
+    )
+    (map-set access-counter holder access-count)
+    (ok (default-to u0 (map-get? contact-counter holder)))
+  )
+)
+
+(define-read-only (get-emergency-contact (holder principal) (contact-id uint))
+  (map-get? emergency-contacts { holder: holder, contact-id: contact-id })
 )
