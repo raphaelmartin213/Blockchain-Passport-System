@@ -491,3 +491,122 @@
 (define-read-only (get-emergency-contact (holder principal) (contact-id uint))
   (map-get? emergency-contacts { holder: holder, contact-id: contact-id })
 )
+
+(define-constant ERR_INVALID_ACTIVITY (err u300))
+
+(define-map passport-activity
+  { holder: principal, activity-id: uint }
+  {
+    activity-type: (string-ascii 30),
+    description: (string-ascii 100),
+    timestamp: uint,
+    recorded-by: principal,
+    impact-score: int
+  }
+)
+
+(define-map activity-counter principal uint)
+
+(define-map reputation-scores
+  { holder: principal }
+  {
+    trust-score: uint,
+    total-activities: uint,
+    positive-events: uint,
+    negative-events: uint,
+    last-updated: uint,
+    expedited-eligible: bool
+  }
+)
+
+(define-data-var total-activities uint u0)
+
+(define-private (calculate-trust-score (positive uint) (negative uint) (total uint))
+  (if (is-eq total u0)
+    u50
+    (let
+      (
+        (base-score (if (> positive negative) (+ u50 (* (- positive negative) u2)) (- u50 (* (- negative positive) u2))))
+        (activity-bonus (if (> total u10) u10 total))
+      )
+      (if (> (+ base-score activity-bonus) u100) u100 (+ base-score activity-bonus))
+    )
+  )
+)
+
+(define-public (log-passport-activity
+  (holder principal)
+  (activity-type (string-ascii 30))
+  (description (string-ascii 100))
+  (impact-score int)
+)
+  (let
+    (
+      (current-time stacks-block-height)
+      (activity-count (+ (default-to u0 (map-get? activity-counter holder)) u1))
+      (passport-data (map-get? passports { holder: holder }))
+    )
+    (asserts! (default-to false (map-get? border-agents tx-sender)) ERR_BORDER_AGENT_UNAUTHORIZED)
+    (asserts! (is-some passport-data) ERR_PASSPORT_NOT_FOUND)
+    (asserts! (> (len activity-type) u0) ERR_INVALID_ACTIVITY)
+    (map-set passport-activity
+      { holder: holder, activity-id: activity-count }
+      {
+        activity-type: activity-type,
+        description: description,
+        timestamp: current-time,
+        recorded-by: tx-sender,
+        impact-score: impact-score
+      }
+    )
+    (map-set activity-counter holder activity-count)
+    (var-set total-activities (+ (var-get total-activities) u1))
+    (ok activity-count)
+  )
+)
+
+(define-public (update-reputation (holder principal))
+  (let
+    (
+      (current-time stacks-block-height)
+      (total (default-to u0 (map-get? activity-counter holder)))
+      (current-rep (default-to 
+        { trust-score: u50, total-activities: u0, positive-events: u0, negative-events: u0, last-updated: u0, expedited-eligible: false }
+        (map-get? reputation-scores { holder: holder })
+      ))
+      (new-positive (get positive-events current-rep))
+      (new-negative (get negative-events current-rep))
+      (calculated-score (calculate-trust-score new-positive new-negative total))
+    )
+    (map-set reputation-scores
+      { holder: holder }
+      {
+        trust-score: calculated-score,
+        total-activities: total,
+        positive-events: new-positive,
+        negative-events: new-negative,
+        last-updated: current-time,
+        expedited-eligible: (> calculated-score u75)
+      }
+    )
+    (ok calculated-score)
+  )
+)
+
+(define-read-only (get-activity-feed (holder principal) (limit uint))
+  (ok {
+    total-activities: (default-to u0 (map-get? activity-counter holder)),
+    latest-activity-id: (default-to u0 (map-get? activity-counter holder))
+  })
+)
+
+(define-read-only (get-activity-details (holder principal) (activity-id uint))
+  (map-get? passport-activity { holder: holder, activity-id: activity-id })
+)
+
+(define-read-only (get-reputation (holder principal))
+  (ok (default-to 
+    { trust-score: u50, total-activities: u0, positive-events: u0, negative-events: u0, last-updated: u0, expedited-eligible: false }
+    (map-get? reputation-scores { holder: holder })
+  ))
+)
