@@ -18,6 +18,11 @@
 (define-constant ERR_MAX_CONTACTS_REACHED (err u202))
 (define-constant ERR_INVALID_CONTACT_DATA (err u203))
 
+(define-constant ERR_FLAG_NOT_FOUND (err u400))
+(define-constant ERR_FLAG_EXISTS (err u401))
+(define-constant ERR_INVALID_SEVERITY (err u402))
+(define-constant ERR_FLAG_RESOLVED (err u403))
+
 (define-map authorized-issuers principal bool)
 
 (define-map passports
@@ -609,4 +614,97 @@
     { trust-score: u50, total-activities: u0, positive-events: u0, negative-events: u0, last-updated: u0, expedited-eligible: false }
     (map-get? reputation-scores { holder: holder })
   ))
+)
+
+(define-map passport-flags
+  { holder: principal, flag-id: uint }
+  {
+    flag-type: (string-ascii 30),
+    severity: uint,
+    reason: (string-ascii 100),
+    flagged-by: principal,
+    flagged-at: uint,
+    is-resolved: bool,
+    resolved-at: uint,
+    resolution-notes: (string-ascii 100)
+  }
+)
+
+(define-map flag-counter principal uint)
+(define-map active-flags-count principal uint)
+(define-data-var total-flags uint u0)
+
+(define-public (flag-passport
+  (holder principal)
+  (flag-type (string-ascii 30))
+  (severity uint)
+  (reason (string-ascii 100))
+)
+  (let
+    (
+      (current-time stacks-block-height)
+      (flag-count (+ (default-to u0 (map-get? flag-counter holder)) u1))
+      (active-count (default-to u0 (map-get? active-flags-count holder)))
+      (passport-data (map-get? passports { holder: holder }))
+    )
+    (asserts! (default-to false (map-get? border-agents tx-sender)) ERR_BORDER_AGENT_UNAUTHORIZED)
+    (asserts! (is-some passport-data) ERR_PASSPORT_NOT_FOUND)
+    (asserts! (and (>= severity u1) (<= severity u5)) ERR_INVALID_SEVERITY)
+    (asserts! (> (len reason) u0) ERR_INVALID_ACTIVITY)
+    (map-set passport-flags
+      { holder: holder, flag-id: flag-count }
+      {
+        flag-type: flag-type,
+        severity: severity,
+        reason: reason,
+        flagged-by: tx-sender,
+        flagged-at: current-time,
+        is-resolved: false,
+        resolved-at: u0,
+        resolution-notes: ""
+      }
+    )
+    (map-set flag-counter holder flag-count)
+    (map-set active-flags-count holder (+ active-count u1))
+    (var-set total-flags (+ (var-get total-flags) u1))
+    (ok flag-count)
+  )
+)
+
+(define-public (resolve-flag
+  (holder principal)
+  (flag-id uint)
+  (resolution-notes (string-ascii 100))
+)
+  (let
+    (
+      (current-time stacks-block-height)
+      (flag-data (unwrap! (map-get? passport-flags { holder: holder, flag-id: flag-id }) ERR_FLAG_NOT_FOUND))
+      (active-count (default-to u0 (map-get? active-flags-count holder)))
+    )
+    (asserts! (default-to false (map-get? border-agents tx-sender)) ERR_BORDER_AGENT_UNAUTHORIZED)
+    (asserts! (not (get is-resolved flag-data)) ERR_FLAG_RESOLVED)
+    (map-set passport-flags
+      { holder: holder, flag-id: flag-id }
+      (merge flag-data {
+        is-resolved: true,
+        resolved-at: current-time,
+        resolution-notes: resolution-notes
+      })
+    )
+    (map-set active-flags-count holder (if (> active-count u0) (- active-count u1) u0))
+    (ok true)
+  )
+)
+
+(define-read-only (get-flag-details (holder principal) (flag-id uint))
+  (map-get? passport-flags { holder: holder, flag-id: flag-id })
+)
+
+(define-read-only (get-flag-summary (holder principal))
+  (ok {
+    total-flags: (default-to u0 (map-get? flag-counter holder)),
+    active-flags: (default-to u0 (map-get? active-flags-count holder)),
+    system-total-flags: (var-get total-flags)
+  })
 )
